@@ -392,73 +392,54 @@ def fetch_station_xml(url: Optional[str]) -> Dict[str, Any]:
         return {"ok": False, "rows": [], "error": f"資料解析錯誤：{exc}"}
 
 
+
 station_url = port_info.get("station_xml_url")
 if station_url:
     st.subheader("🌬️ 波浪與海流觀測資料")
     with st.spinner("正在讀取港口測站 XML…"):
         station_result = fetch_station_xml(station_url)
+
     if station_result["ok"] and station_result["rows"]:
         station_rows = station_result["rows"]
         latest_station = station_rows[-1]
+
         st.caption("資料來源：港灣環境資訊網測站 XML。此區為波浪／海流觀測，不等同潮位預報。")
+
         metric_cols = st.columns(3)
         for col, key in zip(
             metric_cols,
             ["有效波高 HS (m)", "波浪週期 TP (s)", "流速 Velocity (m/s)"],
         ):
             val = latest_station.get(key)
-            col.metric(key, f"{val:.3f}" if isinstance(val, (int, float)) else "缺測")
-        st.caption(f"最新觀測時間：{latest_station['觀測時間'].strftime('%Y-%m-%d %H:%M:%S')}")
+            col.metric(
+                key,
+                f"{val:.3f}" if isinstance(val, (int, float)) else "缺測"
+            )
+
+        st.caption(
+            f"最新觀測時間：{latest_station['觀測時間'].strftime('%Y-%m-%d %H:%M:%S')}"
+        )
+
         station_df = pd.DataFrame([
-            {k: (v.strftime("%Y-%m-%d %H:%M:%S") if isinstance(v, datetime) else v)
-             for k, v in row.items()}
+            {
+                k: v.strftime("%Y-%m-%d %H:%M:%S")
+                if isinstance(v, datetime) else v
+                for k, v in row.items()
+            }
             for row in station_rows
         ])
-st.dataframe(station_df.tail(48), use_container_width=True, hide_index=True)
+
+        st.dataframe(
+            station_df.tail(48),
+            use_container_width=True,
+            hide_index=True
+        )
+
     elif station_result["ok"]:
         st.warning("測站 XML 已連線，但沒有可辨識的 History 觀測紀錄。")
+
     else:
         st.warning(f"測站 XML 暫時無法讀取：{station_result['error']}")
+
 elif selected_port == "高雄港":
     st.info("高雄港目前沿用原 Demo 的潮位資料來源；波浪／海流 XML 尚未加入本版。")
-
-st.subheader("⚓ UKC 計算狀態")
-st.warning(
-    "目前暫停顯示 UKC、可用水深及安全燈號：各港航道設計水深的垂直基準，"
-    "仍須與潮位 API 欄位核對；臺北港水深也尚未確認。"
-    "在基準與航道區段確認前，不將不同基準的數值直接相加。"
-)
-if channel_depth is None:
-    st.write("**航道設計水深：** 待官方資料確認")
-else:
-    st.write(f"**航道參考水深（待核對基準）：** {channel_depth:.2f} m")
-st.write(f"**船舶靜態吃水：** {draft:.2f} m")
-st.caption("Squat 已停用。確認兩者垂直基準一致後，再恢復 UKC 計算。")
-
-st.subheader("📈 實際觀測相對潮位紀錄")
-plot_rows = [
-    {"觀測時間": row["觀測時間"], "相對潮位 Tide_REF_m (m)": float(row["REF"])}
-    for row in usable
-]
-df_observations = pd.DataFrame(plot_rows).set_index("觀測時間")
-st.line_chart(df_observations)
-
-st.subheader("📊 實際觀測資料明細")
-display_rows = []
-for row in observations:
-    item = {
-        "觀測時間": row["觀測時間"].strftime("%Y-%m-%d %H:%M:%S"),
-        "Tide_TWD_m 中潮系統 (m)": row.get("TWD"),
-        "Tide_CDL_m 築港高程 (m)": row.get("CDL"),
-        "Tide_REF_m 相對潮位 (m)": row.get("REF"),
-    }
-    if row.get("備註"):
-        item["備註"] = row["備註"]
-    display_rows.append(item)
-st.dataframe(pd.DataFrame(display_rows), use_container_width=True, hide_index=True)
-
-st.info(
-    f"API 回傳並解析 {len(observations)} 筆紀錄，其中 {len(usable)} 筆有有效的 Tide_REF_m。"
-    "本系統只顯示實際觀測值，不將觀測值外推成未來 24 小時預報，也不推算未來潮窗。"
-)
-
