@@ -413,7 +413,8 @@ if station_url:
             {k: (v.strftime("%Y-%m-%d %H:%M:%S") if isinstance(v, datetime) else v)
              for k, v in row.items()}
             for row in station_rows
-        ])st.dataframe(station_df.tail(48), use_container_width=True, hide_index=True)
+        ])
+st.dataframe(station_df.tail(48), use_container_width=True, hide_index=True)
     elif station_result["ok"]:
         st.warning("測站 XML 已連線，但沒有可辨識的 History 觀測紀錄。")
     else:
