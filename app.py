@@ -1,445 +1,504 @@
-from datetime import datetime
-from typing import Any, Dict, List, Optional
-
-import pandas as pd
-import pytz
-import requests
-import ssl
+import json
 import xml.etree.ElementTree as ET
-from requests.adapters import HTTPAdapter
-from urllib3.poolmanager import PoolManager
+from datetime import datetime
+from pathlib import Path
+from statistics import mean
+from zoneinfo import ZoneInfo
+
+import requests
 import streamlit as st
-from streamlit_js_eval import get_geolocation
 
+# =====================================================
+# 1. 頁面設定
+# =====================================================
 
-class CompatibleTLSAdapter(HTTPAdapter):
-    """放寬 OpenSSL 的 X.509 strict 檢查，但仍保留憑證驗證與主機名稱驗證。"""
-    def __init__(self, *args, **kwargs):
-        self.ssl_context = ssl.create_default_context()
-        strict_flag = getattr(ssl, "VERIFY_X509_STRICT", 0)
-        if strict_flag:
-            self.ssl_context.verify_flags &= ~strict_flag
-        super().__init__(*args, **kwargs)
-
-    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
-        pool_kwargs["ssl_context"] = self.ssl_context
-        self.poolmanager = PoolManager(
-            num_pools=connections,
-            maxsize=maxsize,
-            block=block,
-            **pool_kwargs,
-        )
-
-
-def make_tide_session():
-    session = requests.Session()
-    session.mount("https://", CompatibleTLSAdapter())
-    return session
-
-# 頁面基本設定
 st.set_page_config(
-    page_title="港口過灘與 UKC 評估系統",
+    page_title="臺灣港群 UKC 動態評估系統",
     page_icon="🚢",
-    layout="centered",
+    layout="wide",
 )
 
-tw_tz = pytz.timezone("Asia/Taipei")
-now = datetime.now(tw_tz)
+TW = ZoneInfo("Asia/Taipei")
 
-st.title("🚢 港口過灘與 UKC 評估系統")
-st.caption(f"📅 當前時間：{now.strftime('%Y-%m-%d %H:%M:%S')} (台灣時間)")
-st.info(
-    "本版本使用港灣環境資訊網的實際潮位觀測資料。觀測資料不是未來預報，"
-    "因此本頁不產生未來 24 小時潮位曲線，也不推算未來潮窗。"
+st.markdown(
+    """
+    <style>
+      .block-container { padding-top: 1.5rem; padding-bottom: 2.5rem; }
+      .ukc-card {
+        border-radius: 16px;
+        padding: 24px 20px;
+        text-align: center;
+        border: 1px solid rgba(0,0,0,0.06);
+        margin-bottom: 16px;
+      }
+      .ukc-eyebrow {
+        font-size: 13px;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        margin-bottom: 6px;
+      }
+      .ukc-value {
+        font-size: 48px;
+        font-weight: 800;
+        line-height: 1.1;
+        margin: 4px 0;
+      }
+      .ukc-status {
+        font-size: 17px;
+        font-weight: 700;
+        margin-top: 6px;
+      }
+    </style>
+    """,
+    unsafe_allow_html=True,
 )
 
-# --- 1. 僅保留兩個港口 ---
+st.title("🚢 臺灣港群 UKC 動態評估系統")
+st.caption("Taiwan Ports Dynamic UKC Assessment · Streamlit Cloud Ready")
+
+
+# =====================================================
+# 2. 系統設定（1.台北 ～ 8.蘇澳）
+# =====================================================
+
+BASE_DIR = Path(__file__).resolve().parent
+
 PORTS = {
-    "高雄港": {
-        # 沿用原 Demo 的高雄港第二航道參考水深；正式使用前仍須核對基準與航道區段。
-        "depth": 17.0,
-        "port_code": "KH",
-        "lat": 22.615,
-        "lon": 120.288,
-        "station_xml_url": None,
+    "1. 台北港": {
+        "code": "TP",
+        "tide_url": None,
+        "local_json": "台北.json",
+        "locations": {"主航道（待補水深）": 15.0},
+        "info": "尚未提供水深與即時潮汐 JSON，可先使用本機/上傳 JSON 測試。",
     },
-    "臺北港": {
-        # 臺北港航道水深尚未在本版確認，不填入推測值。
-        "depth": None,
-        "port_code": "TP",
-        "lat": 25.151,
-        "lon": 121.365,
-        "station_xml_url": "https://isohe.ihmt.gov.tw/station/OpenData/XML/GetTPstationXML.aspx",
+    "2. 基隆港": {
+        "code": "KL",
+        "tide_url": None,
+        "local_json": "基隆.json",
+        "locations": {"主航道（待補水深）": 15.0},
+        "info": "尚未提供水深與即時潮汐 JSON，可先使用本機/上傳 JSON 測試。",
     },
-    "基隆港": {
-        # 沿用原 Demo 的參考值；正式使用前仍須核對垂直基準與適用航道。
-        "depth": 15.5,
-        "port_code": "KL",
-        "lat": 25.155,
-        "lon": 121.748,
-        "station_xml_url": "https://isohe.ihmt.gov.tw/station/OpenData/XML/GetKLStationXML.aspx",
+    "3. 台中港": {
+        "code": "TC",
+        "tide_url": None,
+        "local_json": "台中.json",
+        "locations": {"主航道（待補水深）": 15.0},
+        "info": "尚未提供水深與即時潮汐 JSON，可先使用本機/上傳 JSON 測試。",
+    },
+    "4. 布袋港": {
+        "code": "BD",
+        "tide_url": None,
+        "local_json": "布袋.json",
+        "locations": {"主航道（待補水深）": 8.0},
+        "info": "尚未提供水深與即時潮汐 JSON，可先使用本機/上傳 JSON 測試。",
+    },
+    "5. 安平港": {
+        "code": "AP",
+        "tide_url": None,
+        "local_json": "安平.json",
+        "locations": {"主航道（待補水深）": 12.0},
+        "info": "尚未提供水深與即時潮汐 JSON，可先使用本機/上傳 JSON 測試。",
+    },
+    "6. 高雄港": {
+        "code": "KH",
+        "tide_url": "https://isohe.ihmt.gov.tw/opendata/Tide?port=KH&format=XML",
+        "local_json": "高雄.json",
+        "locations": {
+            "一港口": 12.5,
+            "二港口": 17.6,
+            "過港隧道頂": 14.0,
+        },
+        "info": "支援線上 XML 開放資料；若 Repo 內有高雄.json 也可切換本機 JSON。",
+    },
+    "7. 花蓮港": {
+        "code": "HL",
+        "tide_url": None,
+        "local_json": "花蓮.json",
+        "locations": {
+            "港區入口/防波堤段（-16.4~-19.6m 代表值）": 16.4,
+            "外港迴船池（-14~-16.5m 代表值）": 14.0,
+        },
+        "info": "東、西防波堤共長 4,147m，朝 S23.5°W，堤頭最短距離約 275m、有效寬 240m；測站：9號碼頭。",
+    },
+    "8. 蘇澳港": {
+        "code": "SA",
+        "tide_url": None,
+        "local_json": "蘇澳.json",
+        "locations": {
+            "外廓/主航道（-16~-25m 代表值）": 16.0,
+            "南/北迴船池（-12~-16m 代表值）": 12.0,
+        },
+        "info": "外廓設施總長 2,961m，朝 E22.5°S，堤頭間距 250m、有效寬 240m；測站：3號碼頭。",
     },
 }
 
-# --- 2. GPS 定位與港口選擇 ---
-st.subheader("📍 港口與航道選擇")
-geo_data = get_geolocation()
-auto_detected_port = "高雄港第二航道"
-
-if geo_data and "coords" in geo_data:
-    user_lat = geo_data["coords"].get("latitude")
-    user_lon = geo_data["coords"].get("longitude")
-    if user_lat is not None and user_lon is not None:
-        auto_detected_port = min(
-            PORTS,
-            key=lambda name: (
-                (user_lat - PORTS[name]["lat"]) ** 2
-                + (user_lon - PORTS[name]["lon"]) ** 2
-            ),
-        )
-        st.success(
-            f"已取得 GPS 座標 ({user_lat:.4f}, {user_lon:.4f})，"
-            f"依距離估算最近港口：**{auto_detected_port}**"
-        )
-else:
-    st.info("💡 可允許瀏覽器取得定位權限；也可以直接從下方選擇港口。")
-
-port_options = list(PORTS.keys())
-selected_port = st.selectbox(
-    "請選擇目標港口／航道：",
-    port_options,
-    index=port_options.index(auto_detected_port),
-)
-port_info = PORTS[selected_port]
-channel_depth = port_info["depth"]
-port_code = port_info["port_code"]
-
-# --- 3. 船舶參數：停用 Squat，只保留靜態吃水 ---
-st.subheader("🚢 船舶參數")
-draft = st.number_input(
-    "靜態吃水 Static Draft (m)",
-    min_value=0.1,
-    max_value=30.0,
-    value=16.0,
-    step=0.1,
-)
-if channel_depth is None:
-    st.warning("臺北港航道設計水深尚待官方資料確認；本版不填入推測值。")
-else:
-    st.write(f"**航道參考水深：** `{channel_depth:.2f} m`")
-
-st.caption("Squat 動態下沉量已停用；本版 UKC 僅以靜態吃水進行初步估算。")
-
-# --- 4. 港灣環境資訊網：實際觀測潮位 ---
-TIDE_API_URL = "https://isohe.ihmt.gov.tw/opendata/Tide"
+TREND_SAMPLE_COUNT = 5
+MAX_EXTRAPOLATION_MINUTES = 15
+MAX_FUTURE_MINUTES = 5
 
 
-def _first_value(record: Dict[str, Any], candidates: List[str]) -> Any:
-    """從可能的欄位名稱中取第一個有值的欄位。"""
-    for key in candidates:
-        if key in record and record[key] not in (None, ""):
-            return record[key]
-    lower_map = {str(k).lower(): v for k, v in record.items()}
-    for key in candidates:
-        value = lower_map.get(key.lower())
-        if value not in (None, ""):
-            return value
-    return None
+# =====================================================
+# 3. XML / JSON 解析輔助函式
+# =====================================================
+
+def get_tag_name(tag):
+    """去除 XML namespace。"""
+    return tag.split("}")[-1].strip()
 
 
-def _parse_datetime(value: Any) -> Optional[datetime]:
-    """API 的 DateTime 是 YYYYMMDDHHMMSS，例如 20261012194200。"""
-    if value is None:
-        return None
-    try:
-        text = str(value).strip()
-        # 先按 API 明確定義的 14 位日期時間解析，避免被當成 Unix 奈秒而變成 1970 年。
-        if text.endswith(".0"):
-            text = text[:-2]
-        if len(text) == 14 and text.isdigit():
-            dt = datetime.strptime(text, "%Y%m%d%H%M%S")
-            return tw_tz.localize(dt)
-        dt = pd.to_datetime(value, errors="coerce")
-        if pd.isna(dt):
-            return None
-        dt = dt.to_pydatetime()
-        if dt.tzinfo is None:
-            return tw_tz.localize(dt)
-        return dt.astimezone(tw_tz)
-    except Exception:
-        return None
+def parse_tw_datetime(raw_value):
+    """解析 YYYYMMDDHHMMSS 字串或數字為台灣當地時間。"""
+    text = str(raw_value).strip()
+    if len(text) >= 14:
+        text = text[:14]
+    return datetime.strptime(text, "%Y%m%d%H%M%S").replace(tzinfo=TW)
 
 
-def _find_records(payload: Any) -> List[Dict[str, Any]]:
-    """在 API 回傳的常見 JSON 包裝結構中尋找潮位紀錄。"""
-    found: List[Dict[str, Any]] = []
-    time_keys = ["DateTime", "datetime", "ObservationTime", "ObsTime", "time", "Time"]
-    tide_keys = [
-        "Tide_TWD_m", "Tide_TWVD_m", "Tide_CDL_m", "Tide_REF_m",
-        "Tide", "TideHeight", "tide_height", "潮位", "潮高",
-    ]
+def parse_tide_xml(content_bytes):
+    """解析既有 XML 潮汐資料。"""
+    root = ET.fromstring(content_bytes)
+    records = []
+    item_count = 0
+    errors = []
 
-    def walk(node: Any) -> None:
-        if isinstance(node, dict):
-            if (
-                _first_value(node, time_keys) is not None
-                and _first_value(node, tide_keys) is not None
-            ):
-                found.append(node)
-            else:
-                for value in node.values():
-                    if isinstance(value, (dict, list)):
-                        walk(value)
-        elif isinstance(node, list):
-            for item in node:
-                walk(item)
-
-    walk(payload)
-    # 去除同一筆紀錄可能因巢狀結構造成的重複
-    unique: Dict[str, Dict[str, Any]] = {}
-    for item in found:
-        key = str(_first_value(item, time_keys)) + "|" + str(
-            _first_value(item, ["Tide_TWD_m", "Tide_TWVD_m", "Tide_CDL_m", "Tide_REF_m", "Tide", "TideHeight", "潮位", "潮高"])
-        )
-        unique[key] = item
-    return list(unique.values())
-
-
-def _normalise_records(payload: Any) -> List[Dict[str, Any]]:
-    records = _find_records(payload)
-    normalised = []
-    for record in records:
-        dt = _parse_datetime(
-            _first_value(
-                record,
-                ["DateTime", "datetime", "ObservationTime", "ObsTime", "time", "Time"],
-            )
-        )
-        if dt is None:
+    for item in root.iter():
+        if get_tag_name(item.tag) != "Tide_Item":
             continue
-        row: Dict[str, Any] = {"觀測時間": dt}
-        for field, aliases in {
-            "TWD": ["Tide_TWD_m"],
-            "CDL": ["Tide_CDL_m"],
-            "REF": ["Tide_REF_m"],
-        }.items():
-            value = _first_value(record, aliases)
-            try:
-                numeric = float(value) if value not in (None, "") else None
-                # API 用 -999 表示無效/缺測值，不可當成真實潮位。
-                row[field] = None if numeric is None or numeric == -999 else numeric
-            except (TypeError, ValueError):
-                row[field] = None
-        # 若 API 回傳使用非標準欄位，保留通用潮位欄位作備援
-        if all(row.get(k) is None for k in ("TWD", "CDL", "REF")):
-            value = _first_value(
-                record, ["Tide", "TideHeight", "tide_height", "潮位", "潮高"]
-            )
-            try:
-                row["其他潮位欄位"] = float(value)
-            except (TypeError, ValueError):
-                pass
-        note = _first_value(record, ["Note", "note", "Remark", "備註"])
-        if note not in (None, ""):
-            row["備註"] = str(note)
-        normalised.append(row)
-    normalised.sort(key=lambda x: x["觀測時間"])
-    return normalised
+        item_count += 1
+        data = {}
+        for child in list(item):
+            name = get_tag_name(child.tag)
+            value = child.text.strip() if child.text else ""
+            data[name] = value
 
-
-@st.cache_data(ttl=300, show_spinner=False)
-def fetch_observed_tide(port: str) -> Dict[str, Any]:
-    """取得港灣環境資訊網觀測潮位；不建立或補造任何預報值。"""
-    try:
-        session = make_tide_session()
-        response = session.get(
-            TIDE_API_URL,
-            params={"format": "JSON", "port": port},
-            headers={
-                "User-Agent": "Mozilla/5.0",
-                "Accept": "application/json",
-            },
-            timeout=20,
-        )
-        response.raise_for_status()
-        payload = response.json()
-        rows = _normalise_records(payload)
-        return {"ok": True, "rows": rows, "error": None}
-    except requests.RequestException as exc:
-        return {"ok": False, "rows": [], "error": f"HTTP 連線錯誤：{exc}"}
-    except ValueError as exc:
-        return {
-            "ok": False,
-            "rows": [],
-            "error": f"API 回傳內容不是可解析的 JSON：{exc}",
-        }
-    except Exception as exc:
-        return {"ok": False, "rows": [], "error": f"資料解析錯誤：{exc}"}
-
-
-with st.spinner("正在取得港灣環境資訊網觀測潮位…"):
-    tide_result = fetch_observed_tide(port_code)
-
-st.markdown(
-    f"**資料來源：** [港灣環境資訊網](https://isohe.ihmt.gov.tw/Frontend/Report.aspx)  \n"
-    f"**資料類型：** 實際觀測潮位（港口代碼：`{port_code}`）"
-)
-
-if not tide_result["ok"]:
-    st.error("潮位資料取得失敗，無法計算本次 UKC。")
-    st.code(tide_result["error"])
-    st.warning(
-        "目前不會使用模擬公式代替觀測資料。請稍後重試，或檢查網站/API 是否可連線。"
-    )
-    st.stop()
-
-observations = tide_result["rows"]
-if not observations:
-    st.error(
-        "API 已回應，但程式未能從回傳內容辨識潮位紀錄，因此不顯示假資料，也不計算 UKC。"
-    )
-    st.caption(
-        "若網站端點的 JSON 欄位格式有變，需要依實際回傳內容調整資料解析欄位。"
-    )
-    st.stop()
-
-# API 的三種欄位是不同高程/潮位基準，不可任意互換。
-# 這裡以 REF 作為觀測值展示，TWD/CDL 同時列出供核對；在確認航道水深基準前暫停 UKC 數值計算。
-usable = [row for row in observations if row.get("REF") is not None]
-if not usable:
-    st.error("目前沒有有效的 Tide_REF_m 觀測值（API 的 -999 代表缺測），請稍後重試。")
-    st.stop()
-latest = usable[-1]
-latest_time = latest["觀測時間"]
-latest_ref = float(latest["REF"])
-
-st.subheader("🌊 最新實際觀測潮位")
-c1, c2 = st.columns(2)
-with c1:
-    st.metric("相對潮位 Tide_REF_m", f"{latest_ref:.3f} m")
-with c2:
-    st.metric("觀測時間", latest_time.strftime("%Y-%m-%d %H:%M:%S"))
-st.caption(
-    "時間已按 API 的 YYYYMMDDHHMMSS 格式解析。Tide_REF_m 僅先用於觀測值展示；"
-    "在確認航道設計水深與潮位基準一致前，不把它加到設計水深中。"
-)
-
-st.subheader("🧭 其他潮位欄位（分開呈現，不互相替代）")
-latest_fields = []
-for label, key, meaning in [
-    ("Tide_TWD_m", "TWD", "中潮系統潮位"),
-    ("Tide_CDL_m", "CDL", "築港高程系統潮位高程"),
-    ("Tide_REF_m", "REF", "相對潮位"),
-]:
-    value = latest.get(key)
-    latest_fields.append({
-        "API 欄位": label,
-        "說明": meaning,
-        "最新值 (m)": round(float(value), 3) if value is not None else "缺測",
-    })
-st.dataframe(pd.DataFrame(latest_fields), use_container_width=True, hide_index=True)
-
-
-# --- 5. 港口海象測站 XML（波浪／海流觀測，與潮位資料分開呈現） ---
-def fetch_station_xml(url: Optional[str]) -> Dict[str, Any]:
-    if not url:
-        return {"ok": False, "rows": [], "error": "此港口目前沒有已提供的測站 XML 來源。"}
-    try:
-        response = requests.get(
-            url,
-            headers={"User-Agent": "Mozilla/5.0", "Accept": "application/xml,text/xml,*/*"},
-            timeout=20,
-        )
-        response.raise_for_status()
-        root = ET.fromstring(response.content)
-        rows = []
-        for node in root.findall(".//History"):
-            def value(tag: str):
-                element = node.find(tag)
-                return element.text.strip() if element is not None and element.text else None
-
-            raw_time = value("Date_Time")
-            if not raw_time:
+        try:
+            date_text = data.get("DateTime")
+            tide_text = data.get("Tide_REF_m")
+            if not date_text or not tide_text:
                 continue
-            try:
-                observed_at = tw_tz.localize(datetime.strptime(raw_time, "%Y-%m-%d %H:%M:%S"))
-            except ValueError:
+            date_value = parse_tw_datetime(date_text)
+            tide_value = float(tide_text)
+            if tide_value == -999:
                 continue
+            records.append({"time": date_value, "tide": tide_value})
+        except (ValueError, TypeError) as error:
+            if len(errors) < 3:
+                errors.append(str(error))
 
-            row = {"觀測時間": observed_at}
-            for tag, label in [
-                ("HS", "有效波高 HS (m)"),
-                ("TP", "波浪週期 TP (s)"),
-                ("MDIR", "波浪方向 MDIR (°)"),
-                ("Tmean", "平均週期 Tmean (s)"),
-                ("Velocity", "流速 Velocity (m/s)"),
-                ("Vmdir", "流向 Vmdir (°)"),
-                ("Latitude", "緯度"),
-                ("Longitude", "經度"),
-                ("Status", "資料狀態"),
-            ]:
-                raw = value(tag)
-                try:
-                    row[label] = float(raw) if raw not in (None, "") else None
-                except ValueError:
-                    row[label] = raw
-            rows.append(row)
-        rows.sort(key=lambda x: x["觀測時間"])
-        return {"ok": True, "rows": rows, "error": None}
-    except (requests.RequestException, ET.ParseError, ValueError) as exc:
-        return {"ok": False, "rows": [], "error": str(exc)}
-    except Exception as exc:
-        return {"ok": False, "rows": [], "error": f"資料解析錯誤：{exc}"}
-
-
-
-station_url = port_info.get("station_xml_url")
-if station_url:
-    st.subheader("🌬️ 波浪與海流觀測資料")
-    with st.spinner("正在讀取港口測站 XML…"):
-        station_result = fetch_station_xml(station_url)
-
-    if station_result["ok"] and station_result["rows"]:
-        station_rows = station_result["rows"]
-        latest_station = station_rows[-1]
-
-        st.caption("資料來源：港灣環境資訊網測站 XML。此區為波浪／海流觀測，不等同潮位預報。")
-
-        metric_cols = st.columns(3)
-        for col, key in zip(
-            metric_cols,
-            ["有效波高 HS (m)", "波浪週期 TP (s)", "流速 Velocity (m/s)"],
-        ):
-            val = latest_station.get(key)
-            col.metric(
-                key,
-                f"{val:.3f}" if isinstance(val, (int, float)) else "缺測"
-            )
-
-        st.caption(
-            f"最新觀測時間：{latest_station['觀測時間'].strftime('%Y-%m-%d %H:%M:%S')}"
+    if not records:
+        raise ValueError(
+            f"找不到有效潮汐資料。Tide_Item 數量：{item_count}；解析錯誤：{errors}"
         )
+    return records
 
-        station_df = pd.DataFrame([
-            {
-                k: v.strftime("%Y-%m-%d %H:%M:%S")
-                if isinstance(v, datetime) else v
-                for k, v in row.items()
-            }
-            for row in station_rows
-        ])
 
-        st.dataframe(
-            station_df.tail(48),
-            use_container_width=True,
-            hide_index=True
-        )
-
-    elif station_result["ok"]:
-        st.warning("測站 XML 已連線，但沒有可辨識的 History 觀測紀錄。")
-
+def parse_tide_json(payload, tide_field="Tide_REF_m"):
+    """解析港務/運研所格式的潮汐 JSON（根層為 list 或 dict）。"""
+    if isinstance(payload, list):
+        if not payload:
+            raise ValueError("JSON 陣列為空。")
+        dataset = payload[0]
+    elif isinstance(payload, dict):
+        dataset = payload
     else:
-        st.warning(f"測站 XML 暫時無法讀取：{station_result['error']}")
+        raise ValueError("不支援的 JSON 根層格式。")
 
-elif selected_port == "高雄港":
-    st.info("高雄港目前沿用原 Demo 的潮位資料來源；波浪／海流 XML 尚未加入本版。")
+    datas = dataset.get("Datas")
+    if not isinstance(datas, list) or not datas:
+        raise ValueError("JSON 缺少有效的 Datas 陣列。")
+
+    records = []
+    errors = []
+    meta = {
+        "port": dataset.get("Port", ""),
+        "station": dataset.get("Station_Info", ""),
+        "declare": dataset.get("Declare", ""),
+    }
+
+    for row in datas:
+        if not isinstance(row, dict):
+            continue
+        try:
+            date_raw = row.get("DateTime")
+            tide_raw = row.get(tide_field)
+            if date_raw is None or tide_raw is None:
+                continue
+            tide_value = float(tide_raw)
+            if tide_value == -999 or tide_value == -999.0:
+                continue
+            date_value = parse_tw_datetime(date_raw)
+            records.append({"time": date_value, "tide": tide_value})
+        except (ValueError, TypeError) as error:
+            if len(errors) < 3:
+                errors.append(str(error))
+
+    if not records:
+        raise ValueError(
+            f"JSON 中找不到有效潮汐資料（欄位：{tide_field}）；解析錯誤：{errors}"
+        )
+    return records, meta
+
+
+def normalize_records(records):
+    """排序並依時間去重。"""
+    records = sorted(records, key=lambda x: x["time"])
+    unique_records = {}
+    for record in records:
+        unique_records[record["time"]] = record
+    return list(unique_records.values())
+
+
+# =====================================================
+# 4. 讀取潮汐資料
+# =====================================================
+
+@st.cache_data(ttl=60)
+def get_tide_data(port_label, source_mode, tide_field="Tide_REF_m"):
+    port_cfg = PORTS[port_label]
+    meta = {"port": port_label, "station": "", "declare": ""}
+
+    if source_mode == "本機 JSON（Repo 檔案）":
+        json_path = BASE_DIR / port_cfg["local_json"]
+        if not json_path.exists():
+            raise FileNotFoundError(
+                f"找不到本機潮汐檔案：{port_cfg['local_json']}。"
+                "請將 JSON 檔放在與 app.py 相同的 GitHub Repo 資料夾中。"
+            )
+        payload = json.loads(json_path.read_text(encoding="utf-8"))
+        records, meta = parse_tide_json(payload, tide_field=tide_field)
+        return normalize_records(records), meta
+
+    tide_url = port_cfg.get("tide_url")
+    if not tide_url:
+        raise ValueError(
+            f"{port_label} 尚未設定線上 API 網址，請改用「本機 JSON（Repo 檔案）」或「手動上傳 JSON」。"
+        )
+
+    response = requests.get(
+        tide_url,
+        timeout=20,
+        headers={"User-Agent": "Mozilla/5.0"},
+    )
+    response.raise_for_status()
+
+    content_text = response.text.lstrip()
+    if content_text.startswith("{") or content_text.startswith("["):
+        payload = response.json()
+        records, meta = parse_tide_json(payload, tide_field=tide_field)
+    else:
+        records = parse_tide_xml(response.content)
+
+    return normalize_records(records), meta
+
+
+# =====================================================
+# 5. 潮位變化率及目前潮高推算
+# =====================================================
+
+def estimate_current_tide(records, now, allow_historical_demo=False):
+    latest = records[-1]
+    latest_time = latest["time"]
+    latest_tide = latest["tide"]
+
+    elapsed_minutes = (now - latest_time).total_seconds() / 60
+
+    if elapsed_minutes < -MAX_FUTURE_MINUTES:
+        raise ValueError("潮汐資料時間晚於目前時間，請檢查資料來源時間。")
+
+    if elapsed_minutes < 0:
+        elapsed_minutes = 0
+
+    effective_elapsed = elapsed_minutes
+    if elapsed_minutes > MAX_EXTRAPOLATION_MINUTES:
+        if allow_historical_demo:
+            effective_elapsed = 0.0
+        else:
+            raise ValueError(
+                f"最新潮汐資料已經過了 {elapsed_minutes:.1f} 分鐘，"
+                "超過推算時間限制，暫停推算。（可勾選「歷史 JSON 展示模式」）"
+            )
+
+    recent = records[-TREND_SAMPLE_COUNT:]
+    if len(recent) < 2:
+        raise ValueError("有效潮汐紀錄不足，無法推算潮位變化率。")
+
+    base_time = latest_time
+    x_values = [(r["time"] - base_time).total_seconds() / 60 for r in recent]
+    y_values = [r["tide"] for r in recent]
+
+    x_mean = mean(x_values)
+    y_mean = mean(y_values)
+    denominator = sum((x - x_mean) ** 2 for x in x_values)
+    if denominator == 0:
+        raise ValueError("潮汐紀錄時間重複，無法計算變化率。")
+
+    slope = sum((x - x_mean) * (y - y_mean) for x, y in zip(x_values, y_values)) / denominator
+    rate = slope
+    estimated_tide = latest_tide + rate * effective_elapsed
+
+    if rate > 0.001:
+        tide_status = "漲潮中"
+    elif rate < -0.001:
+        tide_status = "退潮中"
+    else:
+        tide_status = "潮位變化不明顯"
+
+    return {
+        "latest_tide": latest_tide,
+        "latest_time": latest_time,
+        "estimated_tide": estimated_tide,
+        "rate": rate,
+        "elapsed": elapsed_minutes,
+        "effective_elapsed": effective_elapsed,
+        "status": tide_status,
+    }
+
+
+# =====================================================
+# 6. 側邊欄與主控制區
+# =====================================================
+
+with st.sidebar:
+    st.header("⚙️ 評估參數")
+    port_label = st.selectbox("選擇港口", list(PORTS.keys()), index=6)
+    port_cfg = PORTS[port_label]
+
+    default_mode_idx = 0 if port_cfg.get("tide_url") else 1
+    source_mode = st.radio(
+        "資料來源",
+        ["線上 API（XML/JSON）", "本機 JSON（Repo 檔案）", "手動上傳 JSON"],
+        index=default_mode_idx,
+    )
+
+    tide_field = st.selectbox(
+        "JSON 潮位基準欄位",
+        ["Tide_REF_m", "Tide_CDL_m", "Tide_TWVD_m"],
+        index=0,
+    )
+
+    locations = port_cfg["locations"]
+    location = st.selectbox("評估位置", list(locations.keys()))
+    reference_depth = st.number_input(
+        "參考水深（m）",
+        min_value=1.0,
+        max_value=50.0,
+        value=float(locations[location]),
+        step=0.1,
+    )
+    draft = st.number_input(
+        "船舶吃水（m）",
+        min_value=0.1,
+        max_value=30.0,
+        value=10.0,
+        step=0.1,
+    )
+    allow_historical_demo = st.checkbox(
+        "歷史 JSON 展示模式",
+        value=True,
+        help="當 JSON 為歷史觀測時間時，以最新觀測時間計算而不中斷。",
+    )
+    if st.button("🔄 重新取得潮汐資料", use_container_width=True):
+        get_tide_data.clear()
+
+st.info(f"📌 {port_label}：{port_cfg['info']}")
+
+uploaded_file = None
+if source_mode == "手動上傳 JSON":
+    uploaded_file = st.file_uploader(f"上傳 {port_label} 潮汐 JSON", type=["json"])
+
+# =====================================================
+# 7. 計算與呈現
+# =====================================================
+
+try:
+    meta = {"port": port_label, "station": "", "declare": ""}
+
+    if source_mode == "手動上傳 JSON":
+        if uploaded_file is None:
+            st.warning("請先上傳 JSON 檔案，或切換至「本機 JSON（Repo 檔案）」。")
+            st.stop()
+        payload = json.load(uploaded_file)
+        records, meta = parse_tide_json(payload, tide_field=tide_field)
+        records = normalize_records(records)
+    else:
+        records, meta = get_tide_data(port_label, source_mode, tide_field=tide_field)
+
+    now = datetime.now(TW)
+    result = estimate_current_tide(
+        records,
+        now,
+        allow_historical_demo=allow_historical_demo,
+    )
+
+    estimated_tide = result["estimated_tide"]
+    current_depth = reference_depth + estimated_tide
+    ukc = current_depth - draft
+    ukc_margin = (ukc / draft) * 100
+
+    if ukc_margin >= 15:
+        depth_bg, depth_color, safety_text = "#EAF7EE", "#168044", "🟢 安全（裕度 ≥ 15%）"
+    elif ukc_margin >= 10:
+        depth_bg, depth_color, safety_text = "#FFF6DF", "#B7791F", "🟡 注意（裕度 10%～15%）"
+    else:
+        depth_bg, depth_color, safety_text = "#FDECEC", "#C62828", "🔴 危險（裕度 < 10%）"
+
+    st.markdown(
+        f'<div class="ukc-card" style="background-color:{depth_bg};color:{depth_color};">'
+        f'<div class="ukc-eyebrow">CURRENT WATER DEPTH · {port_label}</div>'
+        f'<div class="ukc-value">{current_depth:.2f} m</div>'
+        f'<div class="ukc-status">{safety_text}</div></div>',
+        unsafe_allow_html=True,
+    )
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric(f"推算潮高（{tide_field}）", f"{estimated_tide:.3f} m")
+    m2.metric("參考水深", f"{reference_depth:.2f} m")
+    m3.metric("船舶吃水", f"{draft:.2f} m")
+    m4.metric("剩餘淨空 UKC", f"{ukc:.2f} m")
+
+    st.divider()
+
+    t1, t2, t3, t4 = st.columns(4)
+    t1.metric("潮汐狀態", result["status"])
+    t2.metric("潮位變化率", f"{result['rate'] * 60:.3f} m/hr")
+    t3.metric("資料距今", f"{result['elapsed']:.1f} 分鐘")
+    t4.metric("UKC 裕度", f"{ukc_margin:.1f}%")
+
+    if meta.get("station"):
+        st.caption(f"測站資訊：{meta['station']}")
+    st.caption(
+        f"最新觀測：{result['latest_time'].strftime('%Y-%m-%d %H:%M:%S')} "
+        f"（{result['latest_tide']:.3f} m）｜系統時間：{now.strftime('%Y-%m-%d %H:%M:%S')}"
+    )
+
+    chart_data = {
+        r["time"].strftime("%m-%d %H:%M"): r["tide"]
+        for r in records[-72:]
+    }
+    st.line_chart(chart_data)
+
+    with st.expander("查看最近 10 筆潮汐觀測紀錄"):
+        for r in reversed(records[-10:]):
+            st.write(f"{r['time'].strftime('%Y-%m-%d %H:%M:%S')} ｜ {r['tide']:.3f} m")
+
+    if meta.get("declare"):
+        st.caption(f"資料聲明：{meta['declare']}")
+
+    st.warning(
+        "注意：目前水深使用 Demo 參考水深與所選潮位欄位相加推算。"
+        "航道水深圖與潮位垂直基準尚未完成正式核對，結果僅供研究與展示，不可作為正式航行或引水決策依據。"
+    )
+
+except requests.RequestException as error:
+    st.error("無法連線至潮汐資料來源。")
+    st.caption(str(error))
+except ET.ParseError as error:
+    st.error("潮汐 XML 格式解析失敗。")
+    st.caption(str(error))
+except json.JSONDecodeError as error:
+    st.error("潮汐 JSON 格式解析失敗。")
+    st.caption(str(error))
+except Exception as error:
+    st.error("目前無法完成潮高及水深推算。")
+    st.caption(str(error))
