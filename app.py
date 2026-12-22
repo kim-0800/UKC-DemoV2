@@ -65,7 +65,7 @@ st.markdown(
 )
 
 st.title("🚢 臺灣港群 UKC 動態評估系統")
-st.caption("Taiwan Ports Dynamic UKC Assessment · 8 港線上 XML 潮汐與航道規格整合版")
+st.caption("Taiwan Ports Dynamic UKC Assessment · CDL 潮位基準（cm→m 自動換算）")
 
 
 # =====================================================
@@ -74,65 +74,17 @@ st.caption("Taiwan Ports Dynamic UKC Assessment · 8 港線上 XML 潮汐與航�
 
 BASE_DIR = Path(__file__).resolve().parent
 
+DEFAULT_TIDE_FIELD = "Tide_CDL_m"
+
 FALLBACK_TIDE_SERIES = {
-    "TP": [
-        ("20261221080000", 0.40),
-        ("20261221083000", 0.52),
-        ("20261221090000", 0.65),
-        ("20261221093000", 0.77),
-        ("20261221100000", 0.88),
-    ],
-    "KL": [
-        ("20261221080000", 0.35),
-        ("20261221083000", 0.44),
-        ("20261221090000", 0.53),
-        ("20261221093000", 0.61),
-        ("20261221100000", 0.68),
-    ],
-    "TC": [
-        ("20261221080000", 0.80),
-        ("20261221083000", 1.02),
-        ("20261221090000", 1.25),
-        ("20261221093000", 1.46),
-        ("20261221100000", 1.64),
-    ],
-    "BD": [
-        ("20261221080000", 0.55),
-        ("20261221083000", 0.72),
-        ("20261221090000", 0.90),
-        ("20261221093000", 1.06),
-        ("20261221100000", 1.19),
-    ],
-    "AP": [
-        ("20261221080000", 0.30),
-        ("20261221083000", 0.41),
-        ("20261221090000", 0.52),
-        ("20261221093000", 0.62),
-        ("20261221100000", 0.70),
-    ],
-    "KH": [
-        ("20261221080000", 0.28),
-        ("20261221083000", 0.37),
-        ("20261221090000", 0.46),
-        ("20261221093000", 0.54),
-        ("20261221100000", 0.61),
-    ],
-    "HL": [
-        ("20261221080000", 0.52),
-        ("20261221083000", 0.64),
-        ("20261221090000", 0.78),
-        ("20261221093000", 0.91),
-        ("20261221100000", 1.03),
-        ("20261221103000", 1.12),
-    ],
-    "SA": [
-        ("20261221080000", 0.45),
-        ("20261221083000", 0.58),
-        ("20261221090000", 0.71),
-        ("20261221093000", 0.82),
-        ("20261221100000", 0.90),
-        ("20261221103000", 0.96),
-    ],
+    "TP": [("20261221080000", 0.40), ("20261221083000", 0.52), ("20261221090000", 0.65), ("20261221093000", 0.77), ("20261221100000", 0.88)],
+    "KL": [("20261221080000", 0.35), ("20261221083000", 0.44), ("20261221090000", 0.53), ("20261221093000", 0.61), ("20261221100000", 0.68)],
+    "TC": [("20261221080000", 0.80), ("20261221083000", 1.02), ("20261221090000", 1.25), ("20261221093000", 1.46), ("20261221100000", 1.64)],
+    "BD": [("20261221080000", 0.55), ("20261221083000", 0.72), ("20261221090000", 0.90), ("20261221093000", 1.06), ("20261221100000", 1.19)],
+    "AP": [("20261221080000", 0.30), ("20261221083000", 0.41), ("20261221090000", 0.52), ("20261221093000", 0.62), ("20261221100000", 0.70)],
+    "KH": [("20261221080000", 0.28), ("20261221083000", 0.37), ("20261221090000", 0.46), ("20261221093000", 0.54), ("20261221100000", 0.61)],
+    "HL": [("20261221080000", 0.52), ("20261221083000", 0.64), ("20261221090000", 0.78), ("20261221093000", 0.91), ("20261221100000", 1.03), ("20261221103000", 1.12)],
+    "SA": [("20261221080000", 0.45), ("20261221083000", 0.58), ("20261221090000", 0.71), ("20261221093000", 0.82), ("20261221100000", 0.90), ("20261221103000", 0.96)],
 }
 
 PORTS = {
@@ -262,7 +214,7 @@ MAX_FUTURE_MINUTES = 5
 
 
 # =====================================================
-# 3. XML / JSON 解析與正規化
+# 3. XML / JSON 解析、單位換算與正規化
 # =====================================================
 
 def get_tag_name(tag):
@@ -286,9 +238,27 @@ def is_missing_tide(val):
     return val <= -900.0
 
 
-def parse_tide_xml(content_bytes, tide_field="Tide_REF_m"):
+def cdl_to_meters(raw_val, unit_mode="auto"):
+    """
+    將 CDL 潮位換算為公尺（m）。
+    - auto：若 |val| > 10（例如高雄 JSON 中 88.881），視為公分（cm），除以 100；否則視為已是公尺。
+    - cm：強制除以 100。
+    - m：不換算。
+    """
+    val = float(raw_val)
+    if unit_mode == "cm":
+        return val / 100.0, True
+    if unit_mode == "m":
+        return val, False
+    if abs(val) > 10.0:
+        return val / 100.0, True
+    return val, False
+
+
+def parse_tide_xml(content_bytes, unit_mode="auto"):
     root = ET.fromstring(content_bytes)
     records = []
+    converted_any = False
 
     # 格式 A：opendata/Tide?port=XX&format=XML（<Tide_Item>）
     for item in root.iter():
@@ -296,19 +266,22 @@ def parse_tide_xml(content_bytes, tide_field="Tide_REF_m"):
             continue
         data = {get_tag_name(c.tag): (c.text.strip() if c.text else "") for c in list(item)}
         date_text = data.get("DateTime")
-        tide_text = data.get(tide_field) or data.get("Tide_REF_m")
+        tide_text = data.get("Tide_CDL_m") or data.get("Tide_REF_m")
         if not date_text or not tide_text:
             continue
         try:
-            tide_val = float(tide_text)
-            if is_missing_tide(tide_val):
+            raw_val = float(tide_text)
+            if is_missing_tide(raw_val):
                 continue
-            records.append({"time": parse_tw_datetime(date_text), "tide": tide_val})
+            tide_m, was_cm = cdl_to_meters(raw_val, unit_mode=unit_mode)
+            if was_cm:
+                converted_any = True
+            records.append({"time": parse_tw_datetime(date_text), "tide": tide_m})
         except (ValueError, TypeError):
             continue
 
     if records:
-        return records
+        return records, converted_any
 
     # 格式 B：GetSAStationXML.aspx（<TideData>）
     for item in root.iter():
@@ -316,26 +289,29 @@ def parse_tide_xml(content_bytes, tide_field="Tide_REF_m"):
             continue
         data = {get_tag_name(c.tag): (c.text.strip() if c.text else "") for c in list(item)}
         date_text = data.get("Date_Time") or data.get("DateTime")
-        tide_text = data.get("TideValue") or data.get("Tide_REF_m")
+        tide_text = data.get("TideValue") or data.get("Tide_CDL_m") or data.get("Tide_REF_m")
         status_text = data.get("Status", "")
         if not date_text or not tide_text:
             continue
         try:
-            tide_val = float(tide_text)
-            if is_missing_tide(tide_val):
+            raw_val = float(tide_text)
+            if is_missing_tide(raw_val):
                 continue
             if status_text and status_text not in ("0", "OK", "ok"):
                 continue
-            records.append({"time": parse_tw_datetime(date_text), "tide": tide_val})
+            tide_m, was_cm = cdl_to_meters(raw_val, unit_mode=unit_mode)
+            if was_cm:
+                converted_any = True
+            records.append({"time": parse_tw_datetime(date_text), "tide": tide_m})
         except (ValueError, TypeError):
             continue
 
     if not records:
         raise ValueError("XML 中找不到有效潮汐資料。")
-    return records
+    return records, converted_any
 
 
-def parse_tide_json(payload, tide_field="Tide_REF_m"):
+def parse_tide_json(payload, unit_mode="auto"):
     if isinstance(payload, list):
         if not payload:
             raise ValueError("JSON 陣列為空。")
@@ -355,23 +331,31 @@ def parse_tide_json(payload, tide_field="Tide_REF_m"):
         "declare": dataset.get("Declare", ""),
     }
     records = []
+    converted_any = False
+
     for row in datas:
         if not isinstance(row, dict):
             continue
         try:
             date_raw = row.get("DateTime")
-            tide_raw = row.get(tide_field)
+            tide_raw = row.get("Tide_CDL_m")
+            if tide_raw is None:
+                tide_raw = row.get("Tide_REF_m")
             if date_raw is None or tide_raw is None:
                 continue
-            tide_val = float(tide_raw)
-            if is_missing_tide(tide_val):
+            raw_val = float(tide_raw)
+            if is_missing_tide(raw_val):
                 continue
-            records.append({"time": parse_tw_datetime(date_raw), "tide": tide_val})
+            tide_m, was_cm = cdl_to_meters(raw_val, unit_mode=unit_mode)
+            if was_cm:
+                converted_any = True
+            records.append({"time": parse_tw_datetime(date_raw), "tide": tide_m})
         except (ValueError, TypeError):
             continue
+
     if not records:
-        raise ValueError(f"JSON 中找不到有效潮汐資料（欄位：{tide_field}）。")
-    return records, meta
+        raise ValueError("JSON 中找不到有效 CDL 潮汐資料。")
+    return records, meta, converted_any
 
 
 def normalize_records(records):
@@ -388,7 +372,7 @@ def get_fallback_records(port_code):
         "station": "內建展示備援序列（非即時觀測）",
         "declare": "未偵測到線上 API 或 Repo JSON 時自動啟用。",
     }
-    return records, meta, "內建展示資料"
+    return records, meta, "內建展示資料", False
 
 
 # =====================================================
@@ -396,7 +380,7 @@ def get_fallback_records(port_code):
 # =====================================================
 
 @st.cache_data(ttl=60)
-def load_tide_automatic(port_label, tide_field="Tide_REF_m"):
+def load_tide_automatic(port_label, unit_mode="auto"):
     port_cfg = PORTS[port_label]
     tide_url = port_cfg.get("tide_url")
 
@@ -406,11 +390,11 @@ def load_tide_automatic(port_label, tide_field="Tide_REF_m"):
             resp.raise_for_status()
             txt = resp.text.lstrip()
             if txt.startswith("{") or txt.startswith("["):
-                records, meta = parse_tide_json(resp.json(), tide_field=tide_field)
+                records, meta, converted = parse_tide_json(resp.json(), unit_mode=unit_mode)
             else:
-                records = parse_tide_xml(resp.content, tide_field=tide_field)
+                records, converted = parse_tide_xml(resp.content, unit_mode=unit_mode)
                 meta = {"port": port_label, "station": "IHMT 線上 XML", "declare": ""}
-            return normalize_records(records), meta, "線上 API"
+            return normalize_records(records), meta, "線上 API", converted
         except Exception:
             pass
 
@@ -418,13 +402,13 @@ def load_tide_automatic(port_label, tide_field="Tide_REF_m"):
     if json_path.exists():
         try:
             payload = json.loads(json_path.read_text(encoding="utf-8"))
-            records, meta = parse_tide_json(payload, tide_field=tide_field)
-            return normalize_records(records), meta, f"Repo JSON（{port_cfg['local_json']}）"
+            records, meta, converted = parse_tide_json(payload, unit_mode=unit_mode)
+            return normalize_records(records), meta, f"Repo JSON（{port_cfg['local_json']}）", converted
         except Exception:
             pass
 
-    records, meta, label = get_fallback_records(port_cfg["code"])
-    return normalize_records(records), meta, label
+    records, meta, label, converted = get_fallback_records(port_cfg["code"])
+    return normalize_records(records), meta, label, converted
 
 
 # =====================================================
@@ -477,10 +461,10 @@ def estimate_current_tide(records, now, allow_historical_demo=True):
 
 
 # =====================================================
-# 6. 首頁直接操作區
+# 6. 首頁直接操作區（已移除「參考水深」與「潮位基準欄位」選單）
 # =====================================================
 
-c1, c2, c3, c4 = st.columns([1.3, 2.1, 1.0, 1.0])
+c1, c2, c3 = st.columns([1.4, 2.2, 1.1])
 with c1:
     port_label = st.selectbox("選擇港口", list(PORTS.keys()), index=6)
     port_cfg = PORTS[port_label]
@@ -488,18 +472,14 @@ with c2:
     locations = port_cfg["locations"]
     location = st.selectbox("評估位置", list(locations.keys()))
 with c3:
-    reference_depth = st.number_input(
-        "參考水深 (m)", min_value=1.0, max_value=50.0, value=float(locations[location]), step=0.1
-    )
-with c4:
     draft = st.number_input("船舶吃水 (m)", min_value=0.1, max_value=30.0, value=10.0, step=0.1)
 
-r1, r2, r3 = st.columns([1.2, 1.8, 0.8])
+reference_depth = float(locations[location])
+
+r1, r2 = st.columns([2.2, 0.8])
 with r1:
-    tide_field = st.selectbox("潮位基準欄位", ["Tide_REF_m", "Tide_CDL_m", "Tide_TWVD_m"], index=0)
-with r2:
     allow_historical_demo = st.checkbox("歷史資料展示模式（非即時資料以最新觀測點計算）", value=True)
-with r3:
+with r2:
     if st.button("🔄 重新整理", use_container_width=True):
         load_tide_automatic.clear()
 
@@ -513,8 +493,10 @@ st.markdown(
 # 7. 計算與呈現
 # =====================================================
 
+unit_mode = "auto"
+
 try:
-    records, meta, source_label = load_tide_automatic(port_label, tide_field=tide_field)
+    records, meta, source_label, converted = load_tide_automatic(port_label, unit_mode=unit_mode)
     now = datetime.now(TW)
     result = estimate_current_tide(records, now, allow_historical_demo=allow_historical_demo)
 
@@ -539,8 +521,8 @@ try:
     )
 
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric(f"推算潮高（{tide_field}）", f"{estimated_tide:.3f} m")
-    m2.metric("參考水深", f"{reference_depth:.2f} m")
+    m1.metric("推算潮高（CDL）", f"{estimated_tide:.3f} m")
+    m2.metric("預設水深", f"{reference_depth:.2f} m")
     m3.metric("船舶吃水", f"{draft:.2f} m")
     m4.metric("剩餘淨空 UKC", f"{ukc:.2f} m")
 
@@ -550,23 +532,50 @@ try:
     t3.metric("資料距今", f"{result['elapsed']:.1f} 分鐘")
     t4.metric("UKC 裕度", f"{ukc_margin:.1f}%")
 
+    unit_note = "已偵測公分數值並換算為 m（÷100）" if converted else "已是公尺單位（m）"
     st.caption(
-        f"資料來源：{source_label}｜最新觀測：{result['latest_time'].strftime('%Y-%m-%d %H:%M:%S')} "
+        f"基準：{DEFAULT_TIDE_FIELD}（{unit_note}）｜資料來源：{source_label}｜"
+        f"最新觀測：{result['latest_time'].strftime('%Y-%m-%d %H:%M:%S')} "
         f"（{result['latest_tide']:.3f} m）｜系統時間：{now.strftime('%Y-%m-%d %H:%M:%S')}"
     )
 
     chart_data = {r["time"].strftime("%m-%d %H:%M"): r["tide"] for r in records[-72:]}
     st.line_chart(chart_data)
 
-    with st.expander("查看最近 10 筆潮汐觀測紀錄"):
+    with st.expander("查看最近 10 筆潮汐觀測紀錄（m）"):
         for r in reversed(records[-10:]):
             st.write(f"{r['time'].strftime('%Y-%m-%d %H:%M:%S')} ｜ {r['tide']:.3f} m")
 
+    with st.expander("進階：手動覆蓋水深或 CDL 單位換算"):
+        override_depth = st.number_input(
+            "自訂參考水深 (m)",
+            min_value=1.0,
+            max_value=50.0,
+            value=reference_depth,
+            step=0.1,
+            key="adv_depth",
+        )
+        forced_unit = st.selectbox(
+            "CDL 單位換算模式",
+            ["auto（自動偵測 >10 視為 cm÷100）", "cm（強制 ÷100）", "m（不換算）"],
+            index=0,
+        )
+        if override_depth != reference_depth or not forced_unit.startswith("auto"):
+            mode_map = {"auto": "auto", "cm": "cm", "m": "m"}
+            sel_mode = mode_map[forced_unit.split("（")[0]]
+            r_ov, _, src_ov, conv_ov = load_tide_automatic(port_label, unit_mode=sel_mode)
+            est_ov = estimate_current_tide(r_ov, now, allow_historical_demo=allow_historical_demo)
+            depth_ov = override_depth + est_ov["estimated_tide"]
+            ukc_ov = depth_ov - draft
+            st.info(
+                f"覆蓋試算（{src_ov}，換算={conv_ov}）：水深 {depth_ov:.2f} m、UKC {ukc_ov:.2f} m"
+            )
+
     st.warning(
-        "注意：水深區間（如 -16.4~-19.6m、-16~-25m）目前先以較保守下限正值作為參考水深，"
-        "且未完成潮位垂直基準正式核對，結果僅供研究與展示，不可作為正式航行或引水決策依據。"
+        "注意：CDL 數值若為公分（如 88.881 cm → 0.889 m）已自動除以 100 換算為公尺；"
+        "水深區間採保守下限正值，結果僅供研究與展示，不可作為正式航行或引水決策依據。"
     )
 
 except Exception as error:
     st.error("目前無法完成潮高及水深推算。")
-    st.caption(str(error))
+    st.caption(str(error)
