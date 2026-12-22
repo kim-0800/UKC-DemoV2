@@ -65,7 +65,7 @@ st.markdown(
 )
 
 st.title("🚢 臺灣港群 UKC 動態評估系統")
-st.caption("Taiwan Ports Dynamic UKC Assessment · 8 港水深與航道規格整合版")
+st.caption("Taiwan Ports Dynamic UKC Assessment · 8 港線上 XML 潮汐與航道規格整合版")
 
 
 # =====================================================
@@ -138,7 +138,7 @@ FALLBACK_TIDE_SERIES = {
 PORTS = {
     "1. 臺北港": {
         "code": "TP",
-        "tide_url": None,
+        "tide_url": "https://isohe.ihmt.gov.tw/opendata/Tide?port=TP&format=XML",
         "local_json": "台北.json",
         "locations": {
             "外航道（有效寬 400m，水深 -17.5m）": 17.5,
@@ -154,7 +154,7 @@ PORTS = {
     },
     "2. 基隆港": {
         "code": "KL",
-        "tide_url": None,
+        "tide_url": "https://isohe.ihmt.gov.tw/opendata/Tide?port=KL&format=XML",
         "local_json": "基隆.json",
         "locations": {
             "內/外航道下限代表值（-15.0m）": 15.0,
@@ -169,7 +169,7 @@ PORTS = {
     },
     "3. 臺中港": {
         "code": "TC",
-        "tide_url": None,
+        "tide_url": "https://isohe.ihmt.gov.tw/opendata/Tide?port=TC&format=XML",
         "local_json": "台中.json",
         "locations": {
             "南北向主航道與迴船池（寬 400m，水深 -16.0m）": 16.0,
@@ -183,7 +183,7 @@ PORTS = {
     },
     "4. 布袋港": {
         "code": "BD",
-        "tide_url": None,
+        "tide_url": "https://isohe.ihmt.gov.tw/opendata/Tide?port=BD&format=XML",
         "local_json": "布袋.json",
         "locations": {
             "外航道（設計水深 -3.5m）": 3.5,
@@ -197,7 +197,7 @@ PORTS = {
     },
     "5. 安平港": {
         "code": "AP",
-        "tide_url": None,
+        "tide_url": "https://isohe.ihmt.gov.tw/opendata/Tide?port=AP&format=XML",
         "local_json": "安平.json",
         "locations": {
             "港口/航道/迴船池（有效寬 180m，水深 -12.0m）": 12.0,
@@ -226,7 +226,7 @@ PORTS = {
     },
     "7. 花蓮港": {
         "code": "HL",
-        "tide_url": None,
+        "tide_url": "https://isohe.ihmt.gov.tw/opendata/Tide?port=HL&format=XML",
         "local_json": "花蓮.json",
         "locations": {
             "港區入口/防波堤段（-16.4~-19.6m 保守值）": 16.4,
@@ -241,7 +241,7 @@ PORTS = {
     },
     "8. 蘇澳港": {
         "code": "SA",
-        "tide_url": None,
+        "tide_url": "https://isohe.ihmt.gov.tw/station/OpenData/XML/GetSAStationXML.aspx",
         "local_json": "蘇澳.json",
         "locations": {
             "外廓/主航道（寬 240m，-16~-25m 保守值）": 16.0,
@@ -271,29 +271,65 @@ def get_tag_name(tag):
 
 def parse_tw_datetime(raw_value):
     text = str(raw_value).strip()
-    if len(text) >= 14:
-        text = text[:14]
-    return datetime.strptime(text, "%Y%m%d%H%M%S").replace(tzinfo=TW)
+    for fmt in ("%Y%m%d%H%M%S", "%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S"):
+        try:
+            return datetime.strptime(text[:19], fmt).replace(tzinfo=TW)
+        except ValueError:
+            continue
+    digits = "".join(ch for ch in text if ch.isdigit())
+    if len(digits) >= 14:
+        return datetime.strptime(digits[:14], "%Y%m%d%H%M%S").replace(tzinfo=TW)
+    raise ValueError(f"無法解析時間格式：{raw_value}")
 
 
-def parse_tide_xml(content_bytes):
+def is_missing_tide(val):
+    return val <= -900.0
+
+
+def parse_tide_xml(content_bytes, tide_field="Tide_REF_m"):
     root = ET.fromstring(content_bytes)
     records = []
+
+    # 格式 A：opendata/Tide?port=XX&format=XML（<Tide_Item>）
     for item in root.iter():
         if get_tag_name(item.tag) != "Tide_Item":
             continue
         data = {get_tag_name(c.tag): (c.text.strip() if c.text else "") for c in list(item)}
+        date_text = data.get("DateTime")
+        tide_text = data.get(tide_field) or data.get("Tide_REF_m")
+        if not date_text or not tide_text:
+            continue
         try:
-            date_text = data.get("DateTime")
-            tide_text = data.get("Tide_REF_m")
-            if not date_text or not tide_text:
-                continue
             tide_val = float(tide_text)
-            if tide_val == -999:
+            if is_missing_tide(tide_val):
                 continue
             records.append({"time": parse_tw_datetime(date_text), "tide": tide_val})
         except (ValueError, TypeError):
             continue
+
+    if records:
+        return records
+
+    # 格式 B：GetSAStationXML.aspx（<TideData>）
+    for item in root.iter():
+        if get_tag_name(item.tag) != "TideData":
+            continue
+        data = {get_tag_name(c.tag): (c.text.strip() if c.text else "") for c in list(item)}
+        date_text = data.get("Date_Time") or data.get("DateTime")
+        tide_text = data.get("TideValue") or data.get("Tide_REF_m")
+        status_text = data.get("Status", "")
+        if not date_text or not tide_text:
+            continue
+        try:
+            tide_val = float(tide_text)
+            if is_missing_tide(tide_val):
+                continue
+            if status_text and status_text not in ("0", "OK", "ok"):
+                continue
+            records.append({"time": parse_tw_datetime(date_text), "tide": tide_val})
+        except (ValueError, TypeError):
+            continue
+
     if not records:
         raise ValueError("XML 中找不到有效潮汐資料。")
     return records
@@ -328,7 +364,7 @@ def parse_tide_json(payload, tide_field="Tide_REF_m"):
             if date_raw is None or tide_raw is None:
                 continue
             tide_val = float(tide_raw)
-            if tide_val == -999 or tide_val == -999.0:
+            if is_missing_tide(tide_val):
                 continue
             records.append({"time": parse_tw_datetime(date_raw), "tide": tide_val})
         except (ValueError, TypeError):
@@ -372,7 +408,8 @@ def load_tide_automatic(port_label, tide_field="Tide_REF_m"):
             if txt.startswith("{") or txt.startswith("["):
                 records, meta = parse_tide_json(resp.json(), tide_field=tide_field)
             else:
-                records = parse_tide_xml(resp.content)
+                records = parse_tide_xml(resp.content, tide_field=tide_field)
+                meta = {"port": port_label, "station": "IHMT 線上 XML", "declare": ""}
             return normalize_records(records), meta, "線上 API"
         except Exception:
             pass
