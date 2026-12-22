@@ -1,5 +1,2 @@
-streamlit
-pandas
-requests
-pytz
-streamlit-js-eval
+streamlit>=1.38.0
+requests>=2.31.0
